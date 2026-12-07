@@ -1,0 +1,55 @@
+name: Publish EdgeLight v1.0.0
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: edgelight-release-v1.0.0
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Prepare the tested executable and checksums
+        run: python3 scripts/prepare_release.py
+
+      - name: Check the existing draft
+        run: |
+          release_id=$(gh api "repos/$GH_REPO/releases/473001601" --jq 'select(.tag_name == "v1.0.0" and .draft == true and .target_commitish == "c14f28bb40fe983cf462bf225ce39779186a2f99") | .id')
+          if [ "$release_id" != "473001601" ]; then
+            echo "::error::Expected the verified v1.0.0 draft release"
+            exit 1
+          fi
+
+      - name: Upload downloadable files
+        run: |
+          gh release upload v1.0.0 --clobber \
+            'build/release-v1.0.0/EdgeLight.exe#Windows 10/11 x64 — скачать и запустить' \
+            'build/release-v1.0.0/EdgeLight-Windows-x64.zip#Программа с инструкцией и лицензиями' \
+            build/release-v1.0.0/README.txt \
+            build/release-v1.0.0/LICENSE.txt \
+            build/release-v1.0.0/THIRD_PARTY_NOTICES.txt \
+            build/release-v1.0.0/SHA256SUMS.txt
+
+      - name: Verify uploaded bytes before publishing
+        run: |
+          mkdir -p build/downloaded-release
+          gh release download v1.0.0 --dir build/downloaded-release
+          cmp build/release-v1.0.0/SHA256SUMS.txt build/downloaded-release/SHA256SUMS.txt
+          cd build/downloaded-release
+          sha256sum --check SHA256SUMS.txt
+
+      - name: Publish the release
+        run: gh release edit v1.0.0 --draft=false --latest
