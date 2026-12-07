@@ -7,8 +7,8 @@
 namespace light {
 
 struct Settings {
-    int brightness = 80;
-    int widthPercent = 8;
+    int brightness = 75;
+    int widthPercent = 3;
     int tone = 1;
     bool allMonitors = false;
     bool hideUnderCursor = true;
@@ -29,7 +29,7 @@ struct HoverCutout {
 
 inline Settings Normalize(Settings value) {
     value.brightness = std::clamp(value.brightness, 10, 100);
-    value.widthPercent = std::clamp(value.widthPercent, 3, 20);
+    value.widthPercent = std::clamp(value.widthPercent, 1, 12);
     value.tone = std::clamp(value.tone, 0, 2);
     return value;
 }
@@ -57,7 +57,7 @@ inline Rgb LightColor(const Settings& value) {
 inline int BorderPixels(int width, int height, int percentage) {
     const int shortSide = std::min(width, height);
     if (shortSide < 3) return 0;
-    const int percent = std::clamp(percentage, 3, 20);
+    const int percent = std::clamp(percentage, 1, 12);
     // Widen before multiplying: malformed or unusual display sizes must not overflow.
     const auto scaled = static_cast<std::int64_t>(shortSide) * percent / 100;
     return static_cast<int>(std::clamp<std::int64_t>(scaled, 1, (shortSide - 1) / 2));

@@ -7,15 +7,18 @@
 int main() {
     using namespace light;
     const auto defaults = Normalize(Settings{});
-    assert(defaults.brightness == 80 && defaults.widthPercent == 8);
+    assert(defaults.brightness == 75 && defaults.widthPercent == 3);
     assert(defaults.tone == 1 && !defaults.allMonitors);
     assert(defaults.hideUnderCursor);
+    assert(!defaults.laptopBoost);
 
     const auto low = Normalize({INT_MIN, INT_MIN, INT_MIN, true});
-    assert(low.brightness == 10 && low.widthPercent == 3 && low.tone == 0);
+    assert(low.brightness == 10 && low.widthPercent == 1 && low.tone == 0);
     assert(low.allMonitors);
     const auto high = Normalize({INT_MAX, INT_MAX, INT_MAX, false});
-    assert(high.brightness == 100 && high.widthPercent == 20 && high.tone == 2);
+    assert(high.brightness == 100 && high.widthPercent == 12 && high.tone == 2);
+    const auto flags = Normalize({75, 3, 1, true, false, true});
+    assert(flags.allMonitors && !flags.hideUnderCursor && flags.laptopBoost);
 
     const auto warm = LightColor({100, 8, 0, false});
     assert(warm.r == 255 && warm.g == 221 && warm.b == 180);
@@ -30,15 +33,16 @@ int main() {
 
     assert(BorderPixels(1920, 1080, 8) == 86);
     assert(BorderPixels(1080, 1920, 8) == 86);
-    assert(BorderPixels(3840, 2160, 20) == 432);
-    assert(BorderPixels(1920, 1080, INT_MIN) == 32);
-    assert(BorderPixels(1920, 1080, INT_MAX) == 216);
-    assert(BorderPixels(INT_MAX, INT_MAX, 20) == 429496729);
+    assert(BorderPixels(1920, 1080, defaults.widthPercent) == 32);
+    assert(BorderPixels(3840, 2160, 12) == 259);
+    assert(BorderPixels(1920, 1080, INT_MIN) == 10);
+    assert(BorderPixels(1920, 1080, INT_MAX) == 129);
+    assert(BorderPixels(INT_MAX, INT_MAX, 12) == 257698037);
     assert(BorderPixels(INT_MIN, INT_MAX, 8) == 0);
     assert(BorderPixels(0, 1080, 8) == 0);
     assert(BorderPixels(1920, 1, 8) == 0);
     assert(BorderPixels(2, 1920, 8) == 0);
-    assert(BorderPixels(3, 1920, 20) == 1);
+    assert(BorderPixels(3, 1920, 12) == 1);
 
     assert(HoverRadius(86) == 134);
     assert(HoverRadius(86, 144) == 158);
@@ -53,7 +57,7 @@ int main() {
     // Every supported thickness leaves an interior pixel even on tiny displays.
     for (int side = 3; side <= 4096; ++side) {
         int previous = 0;
-        for (int percent = 3; percent <= 20; ++percent) {
+        for (int percent = 1; percent <= 12; ++percent) {
             const int border = BorderPixels(side, side + 1024, percent);
             assert(border >= 1);
             assert(2 * border < side);

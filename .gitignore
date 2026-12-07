@@ -1,6 +1,8 @@
 # Local builds and validation artifacts
 /build/
 /dist/source.zip
+/dist/EdgeLight.exe
+/dist/README.txt
 
 # Native compiler intermediates
 *.o

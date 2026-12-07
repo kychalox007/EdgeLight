@@ -1,13 +1,19 @@
-name: Publish EdgeLight v1.0.0
+name: Publish EdgeLight
 
 on:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Stable release tag matching dist/release.json
+        required: true
+        default: v1.1.0
+        type: string
 
 permissions:
   contents: write
 
 concurrency:
-  group: edgelight-release-v1.0.0
+  group: edgelight-release
   cancel-in-progress: false
 
 jobs:
@@ -17,39 +23,92 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ inputs.tag }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
 
-      - name: Prepare the tested executable and checksums
-        run: python3 scripts/prepare_release.py
-
-      - name: Check the existing draft
+      - name: Validate the requested tag
+        shell: bash
         run: |
-          release_id=$(gh api "repos/$GH_REPO/releases/473001601" --jq 'select(.tag_name == "v1.0.0" and .draft == true and .target_commitish == "c14f28bb40fe983cf462bf225ce39779186a2f99") | .id')
-          if [ "$release_id" != "473001601" ]; then
-            echo "::error::Expected the verified v1.0.0 draft release"
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Use a stable version tag such as v1.1.0"
             exit 1
           fi
 
+      - name: Prepare the pinned executable and checksums
+        run: python3 scripts/prepare_release.py --tag "$RELEASE_TAG"
+
+      - name: Check the existing draft
+        run: |
+          set -euo pipefail
+          gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" > build/release-metadata.json
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          pages = json.loads(Path("build/release-metadata.json").read_text())
+          matches = [release for page in pages for release in page
+                     if release.get("tag_name") == os.environ["RELEASE_TAG"]]
+          if len(matches) != 1:
+              raise SystemExit("Expected exactly one existing release for the requested tag")
+          release = matches[0]
+          release_id = release.get("id")
+          if (release.get("draft") is not True
+                  or release.get("target_commitish") != os.environ["GITHUB_SHA"]
+                  or type(release_id) is not int or release_id <= 0):
+              raise SystemExit("Expected a draft targeting the exact checked-out commit")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as environment:
+              environment.write(f"RELEASE_ID={release_id}\n")
+          PY
+
       - name: Upload downloadable files
         run: |
-          gh release upload v1.0.0 --clobber \
-            'build/release-v1.0.0/EdgeLight.exe#Windows 10/11 x64 — скачать и запустить' \
-            'build/release-v1.0.0/EdgeLight-Windows-x64.zip#Программа с инструкцией и лицензиями' \
-            build/release-v1.0.0/README.txt \
-            build/release-v1.0.0/LICENSE.txt \
-            build/release-v1.0.0/THIRD_PARTY_NOTICES.txt \
-            build/release-v1.0.0/SHA256SUMS.txt
+          set -euo pipefail
+          asset_dir="build/release-$RELEASE_TAG"
+          gh release upload "$RELEASE_TAG" --clobber \
+            "$asset_dir/EdgeLight.exe#Windows 10/11 x64 — скачать и запустить" \
+            "$asset_dir/EdgeLight-Windows-x64.zip#Программа с инструкцией и лицензиями" \
+            "$asset_dir/README.txt" \
+            "$asset_dir/LICENSE.txt" \
+            "$asset_dir/THIRD_PARTY_NOTICES.txt" \
+            "$asset_dir/SHA256SUMS.txt"
 
       - name: Verify uploaded bytes before publishing
         run: |
-          mkdir -p build/downloaded-release
-          gh release download v1.0.0 --dir build/downloaded-release
-          cmp build/release-v1.0.0/SHA256SUMS.txt build/downloaded-release/SHA256SUMS.txt
-          cd build/downloaded-release
+          set -euo pipefail
+          asset_dir="build/release-$RELEASE_TAG"
+          download_dir="build/downloaded-$RELEASE_TAG"
+          mkdir -p "$download_dir"
+          gh release download "$RELEASE_TAG" --dir "$download_dir" \
+            --pattern EdgeLight.exe \
+            --pattern EdgeLight-Windows-x64.zip \
+            --pattern README.txt \
+            --pattern LICENSE.txt \
+            --pattern THIRD_PARTY_NOTICES.txt \
+            --pattern SHA256SUMS.txt
+          cmp "$asset_dir/SHA256SUMS.txt" "$download_dir/SHA256SUMS.txt"
+          cd "$download_dir"
           sha256sum --check SHA256SUMS.txt
 
-      - name: Publish the release
-        run: gh release edit v1.0.0 --draft=false --latest
+      - name: Recheck the draft and publish the verified assets
+        run: |
+          set -euo pipefail
+          gh api "repos/$GH_REPO/releases/$RELEASE_ID" > build/publish-release-metadata.json
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          release = json.loads(Path("build/publish-release-metadata.json").read_text())
+          if (release.get("id") != int(os.environ["RELEASE_ID"])
+                  or release.get("tag_name") != os.environ["RELEASE_TAG"]
+                  or release.get("draft") is not True
+                  or release.get("target_commitish") != os.environ["GITHUB_SHA"]):
+              raise SystemExit("Draft metadata changed; refusing to publish")
+          PY
+          gh api --method PATCH "repos/$GH_REPO/releases/$RELEASE_ID" \
+            -F draft=false -f make_latest=true --silent

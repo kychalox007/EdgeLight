@@ -17,15 +17,15 @@
 #include <vector>
 #include "light_math.h"
 #include "laptop_brightness.h"
+#include "overlay_renderer.h"
 
 namespace {
 constexpr wchar_t OwnerClass[] = L"EdgeLight.Owner.1";
 constexpr wchar_t SettingsClass[] = L"EdgeLight.Settings.1";
-constexpr wchar_t OverlayClass[] = L"EdgeLight.Overlay.1";
 constexpr UINT TrayMessage = WM_APP + 1, ShowSettingsMessage = WM_APP + 2, RebuildMessage = WM_APP + 3;
 constexpr UINT CursorTimer = 1, SaveTimer = 2, TrayClickTimer = 3;
 enum ControlId { ToggleId=100, BrightnessId, WidthId, WarmId, NeutralId, CoolId,
-    HoverId, AllId, StartupId, HideId, ExitId, LaptopId };
+    HoverId, AllId, StartupId, HideId, ExitId, LaptopId, ComfortId, BrightId, UpdateId };
 constexpr COLORREF Background=RGB(22,24,29), Foreground=RGB(240,239,235), Muted=RGB(164,168,178);
 HINSTANCE instance;
 HWND owner=nullptr, panel=nullptr;
@@ -39,8 +39,6 @@ HBRUSH backgroundBrush=nullptr;
 HFONT normalFont=nullptr, titleFont=nullptr, smallFont=nullptr;
 double uiScale=1.0;
 std::wstring configPath, exePath;
-struct Overlay { HWND hwnd=nullptr; RECT bounds{}; HRGN base=nullptr; int border=0; int dpi=96; bool cut=false; POINT cursor{}; };
-std::vector<Overlay> overlays;
 
 int U(int n) { return static_cast<int>(n*uiScale+0.5); }
 COLORREF LightColor() { auto c=light::LightColor(settings); return RGB(c.r,c.g,c.b); }
@@ -77,14 +75,19 @@ void LoadConfig() {
     }
     if(configPath.empty()) return;
     auto read=[](const wchar_t* name,int fallback) { return static_cast<int>(GetPrivateProfileIntW(L"Light",name,fallback,configPath.c_str())); };
-    settings.brightness=read(L"Brightness",80); settings.widthPercent=read(L"Width",8); settings.tone=read(L"Tone",1);
+    bool existing=GetFileAttributesW(configPath.c_str())!=INVALID_FILE_ATTRIBUTES;
+    int version=read(L"ConfigVersion",existing?1:2);
+    settings.brightness=read(L"Brightness",75);
+    settings.widthPercent=read(L"Width",version<2?8:3);
+    if(version<2) settings.widthPercent=settings.widthPercent==8?3:std::max(1,settings.widthPercent/2);
+    settings.tone=read(L"Tone",1);
     settings.allMonitors=read(L"AllMonitors",0)==1; settings.hideUnderCursor=read(L"HideUnderCursor",1)==1;
     settings.laptopBoost=read(L"LaptopBoost",0)==1;
     settings=light::Normalize(settings);
 }
 bool SaveConfig() {
     if(configPath.empty()) return false;
-    std::string value="[Light]\r\nBrightness="+std::to_string(settings.brightness)+"\r\nWidth="+std::to_string(settings.widthPercent)+
+    std::string value="[Light]\r\nConfigVersion=2\r\nBrightness="+std::to_string(settings.brightness)+"\r\nWidth="+std::to_string(settings.widthPercent)+
         "\r\nTone="+std::to_string(settings.tone)+"\r\nAllMonitors="+(settings.allMonitors?"1":"0")+
         "\r\nHideUnderCursor="+(settings.hideUnderCursor?"1":"0")+
         "\r\nLaptopBoost="+(settings.laptopBoost?"1":"0")+"\r\n";
@@ -129,67 +132,14 @@ void UpdateTray() {
     Shell_NotifyIconW(NIM_MODIFY,&n);
 }
 
-LRESULT CALLBACK OverlayProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
-    if(msg==WM_DPICHANGED) { PostMessageW(owner,RebuildMessage,0,0); return 0; }
-    if(msg==WM_NCHITTEST) return HTTRANSPARENT;
-    if(msg==WM_MOUSEACTIVATE) return MA_NOACTIVATE;
-    if(msg==WM_ERASEBKGND) return 1;
-    if(msg==WM_PAINT) { PAINTSTRUCT ps{}; HDC dc=BeginPaint(hwnd,&ps); RECT r{}; GetClientRect(hwnd,&r); auto brush=CreateSolidBrush(LightColor()); FillRect(dc,&r,brush); DeleteObject(brush); EndPaint(hwnd,&ps); return 0; }
-    return DefWindowProcW(hwnd,msg,wp,lp);
-}
-void ClearOverlays() {
-    for(auto& o:overlays) { if(o.hwnd) DestroyWindow(o.hwnd); if(o.base) DeleteObject(o.base); }
-    overlays.clear();
-}
-void UpdateHover() {
-    POINT screen{}; bool haveCursor=GetCursorPos(&screen)!=FALSE;
-    for(auto& o:overlays) {
-        POINT local{screen.x-o.bounds.left,screen.y-o.bounds.top};
-        bool cut=settings.hideUnderCursor && haveCursor && PtInRegion(o.base,local.x,local.y);
-        if(cut==o.cut && (!cut || (local.x==o.cursor.x && local.y==o.cursor.y))) continue;
-        HRGN region=CreateRectRgn(0,0,0,0); if(!region) continue;
-        CombineRgn(region,o.base,nullptr,RGN_COPY);
-        if(cut) {
-            int radius=light::HoverRadius(o.border,o.dpi);
-            HRGN hole=CreateEllipticRgn(local.x-radius,local.y-radius,local.x+radius+1,local.y+radius+1);
-            if(hole) { CombineRgn(region,region,hole,RGN_DIFF); DeleteObject(hole); }
-        }
-        if(!SetWindowRgn(o.hwnd,region,TRUE)) DeleteObject(region);
-        o.cut=cut; o.cursor=local;
-    }
-}
-void SetBaseRegion(Overlay& o) {
-    int w=o.bounds.right-o.bounds.left,h=o.bounds.bottom-o.bounds.top;
-    o.border=light::BorderPixels(w,h,settings.widthPercent);
-    if(o.base) DeleteObject(o.base);
-    o.base=CreateRectRgn(0,0,w,h);
-    const int b=o.border, radius=std::max(2,MulDiv(36,o.dpi,96));
-    HRGN hole=CreateRoundRectRgn(b,b,w-b,h-b,radius,radius);
-    CombineRgn(o.base,o.base,hole,RGN_DIFF); DeleteObject(hole);
-    HRGN copy=CreateRectRgn(0,0,0,0); CombineRgn(copy,o.base,nullptr,RGN_COPY);
-    if(!SetWindowRgn(o.hwnd,copy,TRUE)) DeleteObject(copy);
-    o.cut=false;
-}
-BOOL CALLBACK AddMonitor(HMONITOR monitor,HDC,LPRECT,LPARAM) {
-    MONITORINFO info{}; info.cbSize=sizeof(info); if(!GetMonitorInfoW(monitor,&info)) return TRUE;
-    if(!settings.allMonitors && !(info.dwFlags&MONITORINFOF_PRIMARY)) return TRUE;
-    Overlay o; o.bounds=info.rcMonitor;
-    o.hwnd=CreateWindowExW(WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW|WS_EX_TOPMOST,
-        OverlayClass,L"EdgeLight illumination",WS_POPUP,o.bounds.left,o.bounds.top,o.bounds.right-o.bounds.left,o.bounds.bottom-o.bounds.top,owner,nullptr,instance,nullptr);
-    if(!o.hwnd) return TRUE;
-    o.dpi=static_cast<int>(GetDpiForWindow(o.hwnd));
-    SetLayeredWindowAttributes(o.hwnd,0,255,LWA_ALPHA); SetBaseRegion(o);
-    overlays.push_back(o); return TRUE;
-}
+void RefreshPanel();
 void RebuildOverlays() {
-    ClearOverlays(); if(!active) return;
-    EnumDisplayMonitors(nullptr,nullptr,AddMonitor,0);
-    UpdateHover();
-    for(auto& o:overlays) SetWindowPos(o.hwnd,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
-    if(overlays.empty()) {
+    if(!active) return;
+    if(!screenlight::Begin(instance,owner,RebuildMessage,settings)) {
         active=false; KillTimer(owner,CursorTimer); std::wstring error; laptop::Restore(error);
+        UpdateTray(); RefreshPanel();
         Notice(L"Не удалось создать подсветку экрана. Попробуйте запустить программу заново.");
-    }
+    } else SetTimer(owner,CursorTimer,16,nullptr);
 }
 void RefreshPanel() {
     if(!panel) return;
@@ -199,27 +149,33 @@ void RefreshPanel() {
     CheckDlgButton(panel,StartupId,startup?BST_CHECKED:BST_UNCHECKED);
     CheckDlgButton(panel,LaptopId,settings.laptopBoost?BST_CHECKED:BST_UNCHECKED);
     InvalidateRect(panel,nullptr,FALSE);
-    for(int id:{ToggleId,WarmId,NeutralId,CoolId}) InvalidateRect(GetDlgItem(panel,id),nullptr,TRUE);
+    for(int id:{ToggleId,WarmId,NeutralId,CoolId,ComfortId,BrightId}) InvalidateRect(GetDlgItem(panel,id),nullptr,TRUE);
 }
 void ToggleLight() {
     active=!active;
     if(active) {
         RebuildOverlays();
-        if(active && settings.hideUnderCursor) SetTimer(owner,CursorTimer,30,nullptr);
         if(active && settings.laptopBoost) { std::wstring error; bool ok=laptop::EnableBoost(error); if(!ok || !error.empty()) Notice(error.c_str()); }
     } else {
-        KillTimer(owner,CursorTimer); ClearOverlays();
+        screenlight::Stop();
+        if(screenlight::Exists()) SetTimer(owner,CursorTimer,16,nullptr);
         std::wstring error; if(!laptop::Restore(error)) Notice(error.c_str());
     }
     UpdateTray(); RefreshPanel();
 }
 void Changed(bool geometry=false) {
-    if(active && settings.hideUnderCursor) SetTimer(owner,CursorTimer,30,nullptr);
-    else KillTimer(owner,CursorTimer);
-    if(geometry) for(auto& o:overlays) SetBaseRegion(o);
-    UpdateHover();
-    for(auto& o:overlays) InvalidateRect(o.hwnd,nullptr,TRUE);
+    (void)geometry;
+    screenlight::Update(settings);
+    if(screenlight::Exists()) SetTimer(owner,CursorTimer,16,nullptr);
+    else if(active) {
+        active=false; std::wstring error; laptop::Restore(error); UpdateTray();
+        Notice(L"Не удалось обновить подсветку. Попробуйте включить её ещё раз.");
+    }
     RefreshPanel(); SetTimer(owner,SaveTimer,350,nullptr);
+}
+void OpenUpdates() {
+    auto result=reinterpret_cast<INT_PTR>(ShellExecuteW(panel,L"open",L"https://github.com/kychalox007/EdgeLight/releases/latest",nullptr,nullptr,SW_SHOWNORMAL));
+    if(result<=32) Notice(L"Откройте github.com/kychalox007/EdgeLight/releases в браузере. Перед заменой файла выберите «Выход» в трее. Настройки сохранятся.");
 }
 
 void CreateFonts() {
@@ -234,11 +190,12 @@ void Place(int id,int x,int y,int w,int h) {
 }
 void LayoutPanel() {
     CreateFonts();
+    Place(ComfortId,24,148,220,32); Place(BrightId,256,148,220,32);
     Place(ToggleId,24,195,452,40); Place(BrightnessId,20,282,460,28); Place(WidthId,20,350,460,28);
     Place(WarmId,24,420,144,36); Place(NeutralId,178,420,144,36); Place(CoolId,332,420,144,36);
     Place(HoverId,24,468,452,25); Place(AllId,24,498,452,25);
     Place(LaptopId,24,528,452,25); Place(StartupId,24,558,452,25);
-    Place(HideId,24,638,322,34); Place(ExitId,358,638,118,34);
+    Place(HideId,24,638,204,34); Place(UpdateId,238,638,142,34); Place(ExitId,390,638,86,34);
 }
 void ResizePanel(UINT dpi,const RECT* position=nullptr) {
     MONITORINFO mi{}; mi.cbSize=sizeof(mi); GetMonitorInfoW(MonitorFromWindow(panel,MONITOR_DEFAULTTOPRIMARY),&mi);
@@ -259,12 +216,12 @@ void Child(int id,const wchar_t* cls,const wchar_t* text,DWORD style) {
 void PaintPanel(HDC dc) {
     RECT client{}; GetClientRect(panel,&client); FillRect(dc,&client,backgroundBrush);
     Text(dc,L"EdgeLight",Box(24,18,452,38),titleFont,Foreground);
+    Text(dc,L"1.1.0",Box(400,25,76,22),smallFont,Muted,DT_RIGHT|DT_VCENTER|DT_SINGLELINE);
     Text(dc,L"Мягкий свет для вечерних звонков",Box(24,59,452,22),normalFont,Muted);
-    Rounded(dc,Box(24,94,452,84),active?LightColor():RGB(65,68,76),18);
-    Rounded(dc,Box(34,104,432,64),RGB(31,34,41),12);
-    Text(dc,active?L"Свет включён":L"Готов к включению",Box(44,112,412,24),normalFont,Foreground,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
-    Text(dc,L"Рамка подсвечивает лицо светом экрана",Box(44,139,412,20),smallFont,Muted,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
-    Text(dc,L"Яркость",Box(24,254,300,24),normalFont,Foreground);
+    Rounded(dc,Box(24,94,452,44),active?LightColor():RGB(65,68,76),18);
+    Rounded(dc,Box(28,98,444,36),RGB(31,34,41),12);
+    Text(dc,active?L"Свет включён":L"Готов к включению",Box(36,104,428,24),normalFont,Foreground,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+    Text(dc,L"Интенсивность света",Box(24,254,300,24),normalFont,Foreground);
     auto brightness=std::to_wstring(settings.brightness)+L" %";
     Text(dc,brightness.c_str(),Box(400,254,76,24),normalFont,Muted,DT_RIGHT|DT_VCENTER|DT_SINGLELINE);
     Text(dc,L"Толщина рамки",Box(24,322,300,24),normalFont,Foreground);
@@ -276,7 +233,9 @@ void PaintPanel(HDC dc) {
 }
 void DrawButton(const DRAWITEMSTRUCT* d) {
     int id=static_cast<int>(d->CtlID); bool pressed=(d->itemState&ODS_SELECTED)!=0;
-    bool selected=id>=WarmId&&id<=CoolId&&id-WarmId==settings.tone;
+    bool selected=(id>=WarmId&&id<=CoolId&&id-WarmId==settings.tone)
+        || (id==ComfortId && settings.widthPercent==3 && settings.brightness==75)
+        || (id==BrightId && settings.widthPercent==6 && settings.brightness==100);
     COLORREF bg=id==ToggleId?RGB(255,222,164):selected?RGB(79,68,51):RGB(44,47,55);
     if(pressed) bg=id==ToggleId?RGB(224,192,138):RGB(68,71,80);
     Rounded(d->hDC,d->rcItem,bg,10); wchar_t label[128]{}; GetWindowTextW(d->hwndItem,label,128);
@@ -288,10 +247,12 @@ LRESULT CALLBACK PanelProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     case WM_CREATE:
         panel=hwnd;
         Child(ToggleId,L"BUTTON",L"Включить свет",BS_OWNERDRAW);
+        Child(ComfortId,L"BUTTON",L"Комфортно",BS_OWNERDRAW);
+        Child(BrightId,L"BUTTON",L"Больше света",BS_OWNERDRAW);
         Child(BrightnessId,TRACKBAR_CLASSW,L"Яркость",TBS_NOTICKS|TBS_HORZ);
         Child(WidthId,TRACKBAR_CLASSW,L"Толщина рамки",TBS_NOTICKS|TBS_HORZ);
         SendDlgItemMessageW(hwnd,BrightnessId,TBM_SETRANGE,TRUE,MAKELPARAM(10,100));
-        SendDlgItemMessageW(hwnd,WidthId,TBM_SETRANGE,TRUE,MAKELPARAM(3,20));
+        SendDlgItemMessageW(hwnd,WidthId,TBM_SETRANGE,TRUE,MAKELPARAM(1,12));
         SendDlgItemMessageW(hwnd,BrightnessId,TBM_SETPOS,TRUE,settings.brightness);
         SendDlgItemMessageW(hwnd,WidthId,TBM_SETPOS,TRUE,settings.widthPercent);
         Child(WarmId,L"BUTTON",L"Тёплый",BS_OWNERDRAW); Child(NeutralId,L"BUTTON",L"Нейтральный",BS_OWNERDRAW); Child(CoolId,L"BUTTON",L"Холодный",BS_OWNERDRAW);
@@ -299,7 +260,7 @@ LRESULT CALLBACK PanelProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         Child(AllId,L"BUTTON",L"Подсветка на всех мониторах",BS_AUTOCHECKBOX);
         Child(StartupId,L"BUTTON",L"Запускать вместе с Windows",BS_AUTOCHECKBOX);
         Child(LaptopId,L"BUTTON",L"Режим ноутбука: яркость экрана +20 п. п.",BS_AUTOCHECKBOX);
-        Child(HideId,L"BUTTON",L"Свернуть в трей",BS_OWNERDRAW); Child(ExitId,L"BUTTON",L"Выход",BS_OWNERDRAW);
+        Child(HideId,L"BUTTON",L"Свернуть в трей",BS_OWNERDRAW); Child(UpdateId,L"BUTTON",L"Обновления",BS_OWNERDRAW); Child(ExitId,L"BUTTON",L"Выход",BS_OWNERDRAW);
         RefreshPanel(); return 0;
     case WM_PAINT: {
         PAINTSTRUCT ps{}; auto dc=BeginPaint(hwnd,&ps); RECT r{}; GetClientRect(hwnd,&r);
@@ -332,9 +293,17 @@ LRESULT CALLBACK PanelProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     case WM_COMMAND: {
         int id=LOWORD(wp);
         if(id==ToggleId) ToggleLight();
+        else if(id==ComfortId || id==BrightId) {
+            settings.brightness=id==ComfortId?75:100; settings.widthPercent=id==ComfortId?3:6;
+            settings.tone=1; settings.hideUnderCursor=true;
+            SendDlgItemMessageW(hwnd,BrightnessId,TBM_SETPOS,TRUE,settings.brightness);
+            SendDlgItemMessageW(hwnd,WidthId,TBM_SETPOS,TRUE,settings.widthPercent);
+            Changed(true);
+        }
+        else if(id==UpdateId) OpenUpdates();
         else if(id>=WarmId&&id<=CoolId) { settings.tone=id-WarmId; Changed(); }
         else if(id==HoverId) { settings.hideUnderCursor=IsDlgButtonChecked(hwnd,id)==BST_CHECKED; Changed(); }
-        else if(id==AllId) { settings.allMonitors=IsDlgButtonChecked(hwnd,id)==BST_CHECKED; RebuildOverlays(); Changed(); }
+        else if(id==AllId) { settings.allMonitors=IsDlgButtonChecked(hwnd,id)==BST_CHECKED; Changed(true); }
         else if(id==LaptopId) {
             settings.laptopBoost=IsDlgButtonChecked(hwnd,id)==BST_CHECKED;
             std::wstring error;
@@ -374,10 +343,10 @@ void ShowSettings() {
 void TrayMenu() {
     HMENU menu=CreatePopupMenu();
     AppendMenuW(menu,MF_STRING,ToggleId,active?L"Выключить свет\tCtrl+Alt+L":L"Включить свет\tCtrl+Alt+L");
-    AppendMenuW(menu,MF_STRING,HideId,L"Настройки…"); AppendMenuW(menu,MF_SEPARATOR,0,nullptr); AppendMenuW(menu,MF_STRING,ExitId,L"Выход");
+    AppendMenuW(menu,MF_STRING,HideId,L"Настройки…"); AppendMenuW(menu,MF_STRING,UpdateId,L"Скачать обновление…"); AppendMenuW(menu,MF_SEPARATOR,0,nullptr); AppendMenuW(menu,MF_STRING,ExitId,L"Выход");
     POINT pt{}; GetCursorPos(&pt); SetForegroundWindow(owner);
     UINT id=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,pt.x,pt.y,0,owner,nullptr); DestroyMenu(menu); PostMessageW(owner,WM_NULL,0,0);
-    if(id==ToggleId) ToggleLight(); else if(id==HideId) ShowSettings(); else if(id==ExitId) PostMessageW(owner,WM_CLOSE,0,0);
+    if(id==ToggleId) ToggleLight(); else if(id==HideId) ShowSettings(); else if(id==UpdateId) OpenUpdates(); else if(id==ExitId) PostMessageW(owner,WM_CLOSE,0,0);
 }
 LRESULT CALLBACK OwnerProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     if(taskbarCreated && msg==taskbarCreated) { trayAdded=false; if(!AddTray()) ShowSettings(); UpdateTray(); return 0; }
@@ -385,6 +354,7 @@ LRESULT CALLBACK OwnerProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     case ShowSettingsMessage: ShowSettings(); return 0;
     case RebuildMessage: if(active) RebuildOverlays(); return 0;
     case WM_DISPLAYCHANGE: if(active) RebuildOverlays(); if(panel) ResizePanel(GetDpiForWindow(panel)); return 0;
+    case WM_SETTINGCHANGE: if(active && (wp==SPI_SETWORKAREA || wp==0)) PostMessageW(hwnd,RebuildMessage,0,0); return 0;
     case WM_HOTKEY: if(wp==1) ToggleLight(); else if(wp==2) ShowSettings(); return 0;
     case TrayMessage: {
         UINT event=LOWORD(lp);
@@ -398,7 +368,7 @@ LRESULT CALLBACK OwnerProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         return 0;
     }
     case WM_TIMER:
-        if(wp==CursorTimer) UpdateHover();
+        if(wp==CursorTimer) { screenlight::Tick(); if(!screenlight::Exists()) KillTimer(hwnd,CursorTimer); }
         else if(wp==SaveTimer) SaveChecked();
         else if(wp==TrayClickTimer) { KillTimer(hwnd,TrayClickTimer); ToggleLight(); }
         return 0;
@@ -414,7 +384,7 @@ LRESULT CALLBACK OwnerProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     }
     case WM_DESTROY: {
         laptop::Shutdown();
-        SaveConfig(); KillTimer(hwnd,CursorTimer); KillTimer(hwnd,SaveTimer); KillTimer(hwnd,TrayClickTimer); ClearOverlays();
+        SaveConfig(); KillTimer(hwnd,CursorTimer); KillTimer(hwnd,SaveTimer); KillTimer(hwnd,TrayClickTimer); screenlight::Shutdown();
         NOTIFYICONDATAW n{}; n.cbSize=sizeof(n); n.hWnd=hwnd; n.uID=1; Shell_NotifyIconW(NIM_DELETE,&n);
         UnregisterHotKey(hwnd,1); UnregisterHotKey(hwnd,2); if(panel) DestroyWindow(panel); PostQuitMessage(0); return 0;
     }
@@ -443,7 +413,6 @@ int WINAPI wWinMain(HINSTANCE hInstance,HINSTANCE,PWSTR,int) {
     WNDCLASSEXW wc{}; wc.cbSize=sizeof(wc); wc.hInstance=instance; wc.hCursor=LoadCursorW(nullptr,IDC_ARROW); wc.hIcon=appIcon; wc.hIconSm=appIcon;
     wc.lpszClassName=OwnerClass; wc.lpfnWndProc=OwnerProc; RegisterClassExW(&wc);
     wc.lpszClassName=SettingsClass; wc.lpfnWndProc=PanelProc; wc.hbrBackground=backgroundBrush; RegisterClassExW(&wc);
-    wc.lpszClassName=OverlayClass; wc.lpfnWndProc=OverlayProc; wc.hbrBackground=nullptr; RegisterClassExW(&wc);
     owner=CreateWindowExW(WS_EX_TOOLWINDOW,OwnerClass,L"EdgeLight background",WS_POPUP,0,0,0,0,nullptr,nullptr,instance,nullptr);
     if(!owner) { CloseHandle(mutex); return 1; }
     taskbarCreated=RegisterWindowMessageW(L"TaskbarCreated"); AddTray();
