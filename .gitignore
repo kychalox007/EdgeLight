@@ -1,0 +1,29 @@
+# Local builds and validation artifacts
+/build/
+/dist/source.zip
+
+# Native compiler intermediates
+*.o
+*.obj
+*.res
+*.pdb
+*.ilk
+*.idb
+*.ipch
+*.pch
+*.tlog
+*.lastbuildstate
+
+# IDE and editor caches
+.vs/
+.vscode/
+*.VC.db
+*.VC.VC.opendb
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+
+# OS metadata
+.DS_Store
+Thumbs.db
